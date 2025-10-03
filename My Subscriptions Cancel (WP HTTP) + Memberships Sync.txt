@@ -1,0 +1,134 @@
+My Subscriptions Cancel (WP HTTP) + Memberships Sync
+
+This WooCommerce plugin allows customers to instantly cancel their Stripe or PayPal subscriptions directly from the My Account → View Order page. It also ensures that WooCommerce Memberships linked to that subscription are cancelled at the same time.
+
+It uses only the WordPress HTTP API (no Stripe SDK, no cURL).
+
+🔑 Core Features
+1. Detects Subscription Provider
+
+Looks for stripe_subscription_id or paypal_subscription_id in the order meta.
+
+If not found, falls back to payment method (my_stripe or my_paypal).
+
+Determines if the subscription belongs to Stripe or PayPal.
+
+2. Cancel Subscription Button (Frontend)
+
+On the My Account → View Order page:
+
+Displays a Cancel Subscription button if a subscription exists.
+
+Wrapped in a confirmation modal dialog with:
+
+A “Keep my subscription” option.
+
+A “Cancel now” confirmation button.
+
+Accessible keyboard handling (ESC closes, ENTER confirms).
+
+If already cancelled (mysc_cancel_tag = user_cancelled), shows a red message:
+“Your subscription has already been cancelled…”
+
+3. Stripe Cancellation
+
+Uses wp_remote_request to call:
+DELETE https://api.stripe.com/v1/subscriptions/{sub_id}
+
+Authenticated with the Stripe Secret Key (Basic Auth).
+
+On success:
+
+Adds order note: "Stripe: Subscription cancelled immediately"
+
+Sets meta mysc_cancel_tag = user_cancelled
+
+Cancels linked WooCommerce Memberships.
+
+On failure:
+
+Logs error message from Stripe response.
+
+Displays: “Stripe cancellation failed…”
+
+4. PayPal Cancellation
+
+Uses wp_remote_request to call:
+POST /v1/billing/subscriptions/{id}/cancel
+
+Requires:
+
+PayPal API environment (sandbox/live)
+
+client_id + secret → gets OAuth access token first.
+
+On success (HTTP 204):
+
+Adds order note: "PayPal: Subscription cancelled immediately"
+
+Sets meta mysc_cancel_tag = user_cancelled
+
+Cancels linked WooCommerce Memberships.
+
+On failure:
+
+Logs PayPal error message.
+
+Displays: “PayPal cancellation failed…”
+
+5. WooCommerce Memberships Sync
+
+Finds memberships linked to the cancelled order (via product or plan).
+
+Cancels them immediately using:
+
+cancel_membership() or update_status('cancelled')
+
+Adds order note: "Membership cancelled (User Membership #…)"
+
+Shows notice: “We’re sorry to inform you that your subscription has been cancelled.”
+
+6. UI Customizations
+
+Order details page:
+
+Replaces <h1> title with product name.
+
+Removes “reorder” button.
+
+Removes product quantity column.
+
+Disables product/download links (turns them into plain text).
+
+My Orders list:
+
+Replaces “Order Number” column with Product name.
+
+Shows Cancelled status if subscription was cancelled.
+
+7. Support Notifications
+
+When a user cancels:
+
+Sends an email to support@predictrader.com
+ with:
+
+Order ID
+
+User email
+
+Cancellation date (UTC)
+
+Any stored machine_id values
+
+Also triggers mysc_subscription_cancelled hook (integrates with CME plugin’s cancellation email template).
+
+📌 In Short
+
+Frontend: Customers cancel their subscription in one click from their account page.
+
+Backend: Cancels both Stripe/PayPal subscription and any linked WooCommerce Memberships.
+
+UI: Cleans up the order view to look more product-focused (no extra WooCommerce clutter).
+
+Admin/Support: Notified via email whenever a cancellation happens.

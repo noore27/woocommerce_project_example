@@ -1,0 +1,615 @@
+<?php
+/*
+Plugin Name: My Stripe Gateway
+Description: Custom Stripe card payments + Subscription (no Woo Subscriptions addon). Keys configurable in WP Admin. Logs successful Stripe payments into a minimal custom table via webhook.
+Version: 1.6
+Author: You
+*/
+
+if (!defined('ABSPATH')) exit;
+
+/**
+ * ==========================================================
+ * 0) DB: Minimal table (created on activation)
+ * ==========================================================
+ */
+register_activation_hook(__FILE__, function () {
+    global $wpdb;
+    $table   = $wpdb->prefix . 'my_payments';
+    $charset = $wpdb->get_charset_collate();
+
+    $sql = "CREATE TABLE IF NOT EXISTS $table (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        provider ENUM('stripe','paypal') NULL DEFAULT NULL,
+        provider_event_id VARCHAR(128) NOT NULL,
+        event_time DATETIME NOT NULL,
+        period CHAR(7) NOT NULL,
+        order_id BIGINT UNSIGNED NULL,
+        customer_email VARCHAR(191) NULL,
+        customer_id VARCHAR(128) NULL,
+        subscription_id VARCHAR(128) NULL,
+        transaction_id VARCHAR(128) NULL,
+        amount_cents BIGINT NULL,
+        currency CHAR(3) NULL,
+        raw LONGTEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uniq_provider_event (provider, provider_event_id),
+        UNIQUE KEY uniq_provider_txn (provider, transaction_id),
+        KEY idx_period (period),
+        KEY idx_email_period (customer_email, period),
+        KEY idx_subscription (subscription_id)
+    ) $charset;";
+
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    dbDelta($sql);
+
+    // If the old table does not have uniq_provider_txn, add it
+    $indexes = $wpdb->get_results("SHOW INDEX FROM $table");
+    $has_txn_unique = false;
+    foreach ($indexes as $idx) {
+        if ($idx->Key_name === 'uniq_provider_txn') {
+            $has_txn_unique = true; break;
+        }
+    }
+    if (!$has_txn_unique) {
+        $wpdb->query("ALTER TABLE $table ADD UNIQUE KEY uniq_provider_txn (provider, transaction_id)");
+    }
+});
+
+/**
+ * ==========================================================
+ * 1) WooCommerce Gateway Registration
+ * ==========================================================
+ */
+add_filter('woocommerce_payment_gateways', function($methods) {
+    $methods[] = 'WC_Gateway_My_Stripe';
+    return $methods;
+});
+
+add_filter('woocommerce_available_payment_gateways', function($gateways) {
+    if (count($gateways) === 1) {
+        $gateway = current($gateways);
+        $gateway->chosen = true;
+    }
+    return $gateways;
+});
+
+add_action('plugins_loaded', 'init_my_stripe_gateway');
+function init_my_stripe_gateway() {
+
+    class WC_Gateway_My_Stripe extends WC_Payment_Gateway {
+
+        public function __construct() {
+            $this->id                 = 'my_stripe';
+            $this->method_title       = 'My Stripe Gateway';
+            $this->method_description = 'Stripe card payments with custom subscription creation (no redirect).';
+            $this->has_fields         = true;
+
+            // Admin settings
+            $this->init_form_fields();
+            $this->init_settings();
+
+            // Read saved options
+            $this->title            = $this->get_option('title');
+            $this->publishable_key  = $this->get_option('publishable_key');
+            $this->secret_key       = $this->get_option('secret_key');
+            $this->webhook_secret   = $this->get_option('webhook_secret');
+
+            // Save admin options
+            add_action(
+                'woocommerce_update_options_payment_gateways_' . $this->id,
+                [$this, 'process_admin_options']
+            );
+        }
+
+        public function init_form_fields() {
+            $this->form_fields = [
+                'enabled' => [
+                    'title'   => 'Enable/Disable',
+                    'type'    => 'checkbox',
+                    'label'   => 'Enable My Stripe Gateway',
+                    'default' => 'yes'
+                ],
+                'title' => [
+                    'title'       => 'Title',
+                    'type'        => 'text',
+                    'description' => 'Title shown on the checkout page.',
+                    'default'     => 'Credit Card (Stripe)',
+                    'desc_tip'    => true,
+                ],
+                'publishable_key' => [
+                    'title'       => 'Stripe Publishable Key',
+                    'type'        => 'text',
+                    'description' => 'Your Stripe Publishable (pk_...) key for frontend.',
+                    'default'     => '',
+                    'desc_tip'    => true,
+                ],
+                'secret_key' => [
+                    'title'       => 'Stripe Secret Key',
+                    'type'        => 'password',
+                    'description' => 'Your Stripe Secret (sk_...) key for server-side calls.',
+                    'default'     => '',
+                    'desc_tip'    => true,
+                ],
+                'webhook_secret' => [
+                    'title'       => 'Stripe Webhook Secret',
+                    'type'        => 'password',
+                    'description' => 'Stripe → Developers → Webhooks: Signing secret (whsec_...). Used to verify incoming webhooks at /wp-json/payments/v1/stripe',
+                    'default'     => '',
+                    'desc_tip'    => true,
+                ],
+            ];
+        }
+
+        public function is_available() {
+            $enabled = $this->get_option('enabled') === 'yes';
+            return $enabled && !empty($this->publishable_key) && !empty($this->secret_key);
+        }
+
+        // Checkout UI
+        public function payment_fields() {
+            echo '<div class="mystripe-header">
+                    <span class="mystripe-title">' . esc_html($this->get_title() ?: 'Credit/Debit Cards') . '</span>
+                    <span class="mystripe-brands">
+                        <span class="brand visa" aria-label="Visa"></span>
+                        <span class="brand mc" aria-label="Mastercard"></span>
+                        <span class="brand amex" aria-label="American Express"></span>
+                        <span class="brand discover" aria-label="Discover"></span>
+                    </span>
+                  </div>';
+
+            echo '<div class="mystripe-fields">
+                    <label class="mystripe-label">Card number</label>
+                    <div id="card-number" class="mystripe-element"></div>
+
+                    <div class="mystripe-row">
+                        <div class="mystripe-col">
+                            <label class="mystripe-label">Expiration date</label>
+                            <div id="card-expiry" class="mystripe-element"></div>
+                        </div>
+                        <div class="mystripe-col">
+                            <label class="mystripe-label">Security code</label>
+                            <div id="card-cvc" class="mystripe-element"></div>
+                        </div>
+                    </div>
+                  </div>';
+
+            echo '<div id="card-errors" class="mystripe-error" role="alert"></div>';
+            echo '<input type="hidden" name="stripe_payment_method_id" id="stripe_payment_method_id" value="">';
+        }
+
+        public function validate_fields() {
+            $pm = isset($_POST['stripe_payment_method_id']) ? sanitize_text_field($_POST['stripe_payment_method_id']) : '';
+            if (empty($pm)) {
+                wc_add_notice(__('Please enter a valid card.'), 'error');
+                return false;
+            }
+            if (!preg_match('/^pm_[A-Za-z0-9_]+$/', $pm)) {
+                wc_add_notice(__('Payment method could not be verified. Please check your card details.'), 'error');
+                return false;
+            }
+            return true;
+        }
+
+        public function process_payment($order_id) {
+            $order = wc_get_order($order_id);
+
+            $err = WC()->session ? WC()->session->get('my_stripe_error') : null;
+            if (!empty($err)) {
+                if (WC()->session) WC()->session->__unset('my_stripe_error');
+                wc_add_notice(__('Payment could not be initiated: ') . esc_html($err), 'error');
+                return ['result' => 'failure'];
+            }
+
+            $pi_id  = $order->get_meta('stripe_payment_intent_id');
+            $sub_id = $order->get_meta('stripe_subscription_id');
+            if (empty($pi_id) && empty($sub_id)) {
+                wc_add_notice(__('Payment method could not be verified. Please check your card details.'), 'error');
+                return ['result' => 'failure'];
+            }
+
+            if ($order->get_status() === 'pending') {
+                $order->update_status('pending', 'Awaiting Stripe confirmation via webhook.');
+            }
+
+            return [
+                'result'   => 'success',
+                'redirect' => $this->get_return_url($order),
+            ];
+        }
+    }
+
+    // Billing fields required
+    add_filter('woocommerce_checkout_fields', function($fields) {
+        $fields['billing']['billing_first_name']['required'] = true;
+        $fields['billing']['billing_last_name']['required']  = true;
+        $fields['billing']['billing_address_1']['required']  = true;
+        $fields['billing']['billing_city']['required']       = true;
+        $fields['billing']['billing_state']['required']      = true;
+        $fields['billing']['billing_postcode']['required']   = true;
+        $fields['billing']['billing_phone']['required']      = true;
+        $fields['billing']['billing_email']['required']      = true;
+        return $fields;
+    });
+}
+
+// Enqueue Stripe.js + your script
+add_action('wp_enqueue_scripts', function() {
+    if (function_exists('is_checkout') && is_checkout()) {
+        wp_enqueue_script('stripe-js','https://js.stripe.com/v3/',[],null,true);
+        wp_enqueue_script(
+            'my-stripe',
+            plugin_dir_url(__FILE__) . 'stripe.js',
+            ['stripe-js', 'jquery'],
+            null,
+            true
+        );
+
+        $settings = get_option('woocommerce_my_stripe_settings', []);
+        $pk = isset($settings['publishable_key']) ? $settings['publishable_key'] : '';
+
+        wp_localize_script('my-stripe', 'stripe_vars', [
+            'publicKey' => $pk,
+        ]);
+    }
+}, 20);
+
+/**
+ * ==========================================================
+ * 2) Create Subscription during checkout + patch order
+ * ==========================================================
+ */
+add_action('woocommerce_checkout_create_order', function($order, $data) {
+    if (!empty($_POST['stripe_payment_method_id'])) {
+
+        // Stripe SDK
+        $stripe_sdk_path = WP_PLUGIN_DIR . '/stripe-php/init.php';
+        if (!file_exists($stripe_sdk_path)) {
+            $order->add_order_note('Stripe Error: stripe-php SDK not found at '.$stripe_sdk_path);
+            if (WC()->session) WC()->session->set('my_stripe_error', 'Stripe SDK not found');
+            return;
+        }
+        require_once $stripe_sdk_path;
+
+        // Secret Key
+        $settings  = get_option('woocommerce_my_stripe_settings', []);
+        $secretKey = isset($settings['secret_key']) ? trim($settings['secret_key']) : '';
+
+        if (empty($secretKey)) {
+            $order->add_order_note('Stripe Error: Secret Key is not configured in gateway settings.');
+            if (WC()->session) WC()->session->set('my_stripe_error', 'Stripe Secret Key missing');
+            return;
+        }
+
+        \Stripe\Stripe::setApiKey($secretKey);
+
+        $payment_method_id = sanitize_text_field($_POST['stripe_payment_method_id']);
+
+        try {
+            // 1) Create Customer
+            $customer = \Stripe\Customer::create([
+                'email'            => isset($data['billing_email']) ? $data['billing_email'] : '',
+                'payment_method'   => $payment_method_id,
+                'invoice_settings' => ['default_payment_method' => $payment_method_id],
+            ]);
+
+            // 2) For each product, if price_id exists, create Subscription
+            $items = $order->get_items();
+
+            foreach ($items as $item) {
+                $product_id = $item->get_product_id();
+                $price_id   = get_post_meta($product_id, '_stripe_price_id', true);
+
+                if ($price_id) {
+                    $subscription = \Stripe\Subscription::create([
+                        'customer' => $customer->id,
+                        'items'    => [[ 'price' => $price_id ]],
+                        'expand'   => ['latest_invoice.payment_intent'],
+                        'metadata' => [
+                            'order_id' => (string) $order->get_id(),
+                        ],
+                    ]);
+
+                    $order->update_meta_data('stripe_subscription_id', $subscription->id);
+                    error_log("MYSTRIPE: Order {$order->get_id()} subscription_id={$subscription->id}");
+
+                    $order->save();
+
+                    $pi = $subscription->latest_invoice->payment_intent ?? null;
+                    $pi_id = null;
+                    if (is_object($pi) && !empty($pi->id)) {
+                        $pi_id = $pi->id;
+                    } elseif (is_string($pi)) {
+                        $pi_id = $pi;
+                    }
+                    if ($pi_id) {
+                        $order->update_meta_data('stripe_payment_intent_id', $pi_id);
+                        error_log("MYSTRIPE: Order {$order->get_id()} payment_intent_id={$pi_id}");
+
+                        $order->save();
+                    }
+
+                } else {
+                    $order->add_order_note("Stripe Price ID not found for product ID: $product_id");
+                }
+            }
+
+            if ($order->get_status() === 'pending') {
+                $order->add_order_note('Stripe: Subscription created. Waiting for successful payment webhook.');
+            }
+            $order->save();
+
+        } catch (Exception $e) {
+            $order->add_order_note('Stripe Error: ' . $e->getMessage());
+            if (WC()->session) WC()->session->set('my_stripe_error', $e->getMessage());
+        }
+    }
+}, 10, 2);
+
+// Product meta field (Stripe Price ID)
+add_action('woocommerce_product_options_general_product_data', function() {
+    woocommerce_wp_text_input([
+        'id'          => '_stripe_price_id',
+        'label'       => 'Stripe Price ID',
+        'desc_tip'    => true,
+        'description' => 'Enter the Stripe Price ID for this product (Stripe Dashboard → Products → Price ID).',
+    ]);
+});
+
+add_action('woocommerce_process_product_meta', function($post_id) {
+    if (isset($_POST['_stripe_price_id'])) {
+        update_post_meta($post_id, '_stripe_price_id', sanitize_text_field($_POST['_stripe_price_id']));
+    }
+});
+
+// Keep the gateway box open on checkout
+add_action('wp_footer', function() {
+    if (function_exists('is_checkout') && is_checkout()) {
+        ?>
+        <script>
+        jQuery(function($){
+            $(".payment_box.payment_method_my_stripe").show();
+        });
+        </script>
+        <?php
+    }
+});
+
+/**
+ * ==========================================================
+ * 3) Helpers: insert into table + find by order meta
+ * ==========================================================
+ */
+function my_payments_insert($row) {
+    global $wpdb;
+    $table = $wpdb->prefix . 'my_payments';
+
+    $defaults = [
+        'provider'          => 'stripe',
+        'provider_event_id' => null,
+        'event_time'        => current_time('mysql', true), // UTC
+        'period'            => gmdate('Y-m'),
+        'order_id'          => null,
+        'customer_email'    => null,
+        'customer_id'       => null,
+        'subscription_id'   => null,
+        'transaction_id'    => null,
+        'amount_cents'      => null,
+        'currency'          => null,
+        'raw'               => null,
+    ];
+    $data = wp_parse_args($row, $defaults);
+    error_log("MYSTRIPE: DB insert → order_id={$data['order_id']}, txn={$data['transaction_id']}, email={$data['customer_email']}, amount={$data['amount_cents']}");
+
+    $sql = $wpdb->prepare(
+        "INSERT IGNORE INTO $table
+        (provider, provider_event_id, event_time, period, order_id, customer_email, customer_id, subscription_id, transaction_id, amount_cents, currency, raw)
+        VALUES (%s,%s,%s,%s,%d,%s,%s,%s,%s,%d,%s,%s)",
+        $data['provider'],
+        $data['provider_event_id'],
+        $data['event_time'],
+        $data['period'],
+        $data['order_id'] ? (int)$data['order_id'] : 0,
+        $data['customer_email'],
+        $data['customer_id'],
+        $data['subscription_id'],
+        $data['transaction_id'],
+        $data['amount_cents'] ? (int)$data['amount_cents'] : 0,
+        $data['currency'],
+        $data['raw']
+    );
+
+    return $wpdb->query($sql);
+}
+
+function my_stripe_find_order_by_meta($meta_key, $meta_value) {
+    global $wpdb;
+    $post_id = $wpdb->get_var($wpdb->prepare(
+        "SELECT post_id FROM {$wpdb->postmeta}
+         WHERE meta_key = %s AND meta_value = %s
+         ORDER BY post_id DESC LIMIT 1",
+        $meta_key, $meta_value
+    ));
+    return $post_id ? (int) $post_id : null;
+}
+
+/**
+ * ==========================================================
+ * 4) Stripe Webhook endpoint — ONLY invoice.payment_succeeded
+ *     URL: /wp-json/payments/v1/stripe
+ * ==========================================================
+ */
+add_action('rest_api_init', function () {
+    register_rest_route('payments/v1', '/stripe', [
+        'methods'  => 'POST',
+        'callback' => 'my_payments_webhook_stripe',
+        'permission_callback' => '__return_true',
+    ]);
+});
+
+function my_payments_webhook_stripe(\WP_REST_Request $request) {
+    // Stripe SDK
+    if (!class_exists('\Stripe\Webhook')) {
+        $stripe_sdk_path = WP_PLUGIN_DIR . '/stripe-php/init.php';
+        if (!file_exists($stripe_sdk_path)) {
+            return new \WP_REST_Response(['ok'=>false,'err'=>'Stripe SDK not found'], 500);
+        }
+        require_once $stripe_sdk_path;
+    }
+
+    // Settings
+    $settings = get_option('woocommerce_my_stripe_settings', []);
+    $whsec    = isset($settings['webhook_secret']) ? trim($settings['webhook_secret']) : '';
+    $sk       = isset($settings['secret_key']) ? trim($settings['secret_key']) : '';
+    if (!$whsec) {
+        return new \WP_REST_Response(['ok'=>false,'err'=>'Stripe whsec missing'], 400);
+    }
+    if ($sk) {
+        \Stripe\Stripe::setApiKey($sk);
+    }
+
+    $payload   = $request->get_body();
+    $sigHeader = $_SERVER['HTTP_STRIPE_SIGNATURE'] ?? '';
+
+    try {
+        $event = \Stripe\Webhook::constructEvent($payload, $sigHeader, $whsec);
+        error_log("MYSTRIPE: Webhook received type={$event->type}, id={$event->id}");
+    } catch (\UnexpectedValueException $e) {
+        return new \WP_REST_Response(['ok'=>false,'err'=>'Invalid payload'], 400);
+    } catch (\Stripe\Exception\SignatureVerificationException $e) {
+        return new \WP_REST_Response(['ok'=>false,'err'=>'Bad signature'], 400);
+    }
+
+    // ONLY process invoice.payment_succeeded
+    if ($event->type !== 'invoice.payment_succeeded') {
+        return new \WP_REST_Response(['ok'=>true, 'skipped'=>true], 200);
+    }
+
+    /** @var \Stripe\Invoice $inv */
+    $inv = $event->data->object;
+    $created = isset($inv->created) ? (int)$inv->created : time();
+
+    // Always expand invoice for subscription + PI
+    if ($sk) {
+        try {
+            $inv_full = \Stripe\Invoice::retrieve([
+                'id'     => $inv->id,
+                'expand' => ['payment_intent', 'subscription']
+            ]);
+            $inv = $inv_full;
+        } catch (\Exception $e) {
+            error_log("MYSTRIPE: Failed to expand invoice {$inv->id}: " . $e->getMessage());
+        }
+    }
+
+    // Email fallback
+    $email = !empty($inv->customer_email) ? $inv->customer_email : null;
+
+    // Subscription ID
+    $subscription_id = null;
+    if (!empty($inv->subscription)) {
+        $subscription_id = is_string($inv->subscription)
+            ? $inv->subscription
+            : ($inv->subscription->id ?? null);
+    }
+    // Sometimes comes under parent.subscription_details.subscription
+    if (!$subscription_id && !empty($inv->parent->subscription_details->subscription)) {
+        $subscription_id = $inv->parent->subscription_details->subscription;
+        error_log("MYSTRIPE: Retrieved subscription {$subscription_id} from parent.subscription_details");
+    }
+
+    // Transaction ID (prefer PaymentIntent, fallback to Invoice ID)
+    $pi_id = null;
+    if (!empty($inv->payment_intent)) {
+        $pi_id = is_string($inv->payment_intent)
+            ? $inv->payment_intent
+            : ($inv->payment_intent->id ?? null);
+    }
+    if (!$pi_id && !empty($inv->id)) {
+        $pi_id = $inv->id;
+        error_log("MYSTRIPE: Using invoice.id {$pi_id} as transaction_id (payment_intent empty)");
+    }
+
+    // Log invoice summary
+    error_log("MYSTRIPE: Invoice subscription={$subscription_id}, pi_id={$pi_id}, customer={$inv->customer}, email={$email}");
+
+    // Order lookup (first by subscription_id, then PI)
+    $order_id = null;
+    if ($subscription_id) {
+        $order_id = my_stripe_find_order_by_subscription($subscription_id);
+        error_log("MYSTRIPE: Order lookup for SUB {$subscription_id} → order_id=" . ($order_id ?: 'NULL'));
+    }
+    if (!$order_id && $pi_id) {
+        $order_id = my_stripe_find_order_by_meta('stripe_payment_intent_id', (string)$pi_id);
+        error_log("MYSTRIPE: Order lookup for PI {$pi_id} → order_id=" . ($order_id ?: 'NULL'));
+    }
+
+    // Insert into DB
+    my_payments_insert([
+        'provider_event_id' => $event->id,
+        'event_time'        => gmdate('Y-m-d H:i:s', $created),
+        'period'            => gmdate('Y-m', $created),
+        'order_id'          => $order_id,
+        'customer_email'    => $email,
+        'customer_id'       => $inv->customer ?? null,
+        'subscription_id'   => $subscription_id,
+        'transaction_id'    => $pi_id,
+        'amount_cents'      => isset($inv->amount_paid) ? (int)$inv->amount_paid : null,
+        'currency'          => isset($inv->currency) ? strtoupper($inv->currency) : null,
+        'raw'               => $payload,
+    ]);
+
+    // Mark order as paid
+    if ($order_id) {
+        $order = wc_get_order($order_id);
+        if ($order && !$order->is_paid()) {
+            error_log("MYSTRIPE: Completing payment for order #{$order_id}");
+            $order->payment_complete($pi_id);
+            $order->add_order_note('Stripe: invoice.payment_succeeded webhook confirmed payment.');
+        } else {
+            error_log("MYSTRIPE: Order #{$order_id} already paid or not found");
+        }
+    } else {
+        error_log("MYSTRIPE: No order_id found for PI {$pi_id}");
+    }
+
+    return new \WP_REST_Response(['ok'=>true], 200);
+}
+
+// enqueue CSS
+add_action('wp_enqueue_scripts', function() {
+    if (function_exists('is_checkout') && is_checkout()) {
+        wp_enqueue_style(
+            'my-stripe-css',
+            plugin_dir_url(__FILE__) . 'stripe.css',
+            [],
+            null
+        );
+    }
+}, 21);
+
+function my_stripe_find_order_by_subscription($subscription_id) {
+    global $wpdb;
+
+    // If HPOS table exists, look there
+    $table = $wpdb->prefix . 'wc_orders_meta';
+    $order_id = $wpdb->get_var($wpdb->prepare(
+        "SELECT order_id FROM $table
+         WHERE meta_key = 'stripe_subscription_id' AND meta_value = %s
+         ORDER BY order_id DESC LIMIT 1",
+        $subscription_id
+    ));
+
+    // Fallback to classic wp_postmeta if HPOS not available
+    if (!$order_id) {
+        $order_id = $wpdb->get_var($wpdb->prepare(
+            "SELECT post_id FROM {$wpdb->postmeta}
+             WHERE meta_key = 'stripe_subscription_id' AND meta_value = %s
+             ORDER BY post_id DESC LIMIT 1",
+            $subscription_id
+        ));
+    }
+
+    return $order_id ? (int) $order_id : null;
+}

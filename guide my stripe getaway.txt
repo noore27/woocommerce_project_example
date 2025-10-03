@@ -1,0 +1,148 @@
+🔹 Overview
+
+This plugin integrates Stripe card payments + subscriptions into WooCommerce without needing the official WooCommerce Subscriptions addon.
+It creates subscriptions directly via the Stripe API, verifies payments through Stripe webhooks, and logs all successful payments into a custom database table (wp_my_payments).
+
+🔹 Database Layer
+
+On activation, it creates (or upgrades) a custom table: wp_my_payments
+
+Columns: provider, provider_event_id, transaction_id, subscription_id, customer_email, amount_cents, currency, etc.
+
+Unique indexes on (provider, provider_event_id) and (provider, transaction_id) → ensures idempotency (no duplicates).
+
+Indexed by period, email+period, and subscription_id for fast lookups.
+
+🔹 WooCommerce Gateway (WC_Gateway_My_Stripe)
+
+Registered as my_stripe in WooCommerce.
+
+Admin settings:
+
+Enable/disable
+
+Title shown on checkout
+
+Stripe Publishable Key (pk_…)
+
+Stripe Secret Key (sk_…)
+
+Stripe Webhook Secret (whsec_…)
+
+Checkout UI:
+
+Renders Stripe Elements for card number, expiry, CVC.
+
+Shows credit card brand icons.
+
+Validates that stripe_payment_method_id is present and properly formatted.
+
+process_payment():
+
+Ensures either a PaymentIntent ID or Subscription ID is already attached to the order.
+
+Leaves order status as pending → waiting for webhook confirmation.
+
+Redirects customer to the thank-you page.
+
+🔹 Checkout: Create Stripe Subscription
+
+Hook: woocommerce_checkout_create_order
+
+Loads Stripe SDK (stripe-php).
+
+Creates a Customer in Stripe with email + PaymentMethod.
+
+For each product in the order:
+
+Reads _stripe_price_id (admin-defined).
+
+Creates a Subscription with that price.
+
+Expands latest_invoice.payment_intent.
+
+Stores in order meta:
+
+stripe_subscription_id
+
+stripe_payment_intent_id
+
+Adds order note: "Stripe: Subscription created. Waiting for successful payment webhook."
+
+🔹 Product-level Config
+
+Adds a custom field in the product edit screen:
+
+Stripe Price ID (_stripe_price_id)
+
+This links WooCommerce products to Stripe subscription prices.
+
+🔹 Webhook Endpoint
+
+Exposed at:
+
+POST /wp-json/payments/v1/stripe
+
+Flow:
+
+Verifies Stripe signature using webhook_secret.
+
+Only processes invoice.payment_succeeded events.
+
+Expands the invoice to include payment_intent + subscription.
+
+Extracts:
+
+subscription_id
+
+payment_intent (or fallback to invoice.id)
+
+customer_email
+
+amount_paid + currency
+
+Looks up WooCommerce order:
+
+First by stripe_subscription_id
+
+Then by stripe_payment_intent_id
+
+Inserts payment record into wp_my_payments.
+
+If order is found and not already paid → calls $order->payment_complete($pi_id) and adds note.
+
+🔹 Helper Features
+
+Auto-select gateway if it’s the only one available.
+
+Keeps gateway box open by forcing .payment_box visible.
+
+Enqueues Stripe.js, stripe.js (custom logic), and stripe.css (styling).
+
+Requires billing fields (address, phone, email, etc.) for Stripe compliance.
+
+🔹 Security & Reliability
+
+Webhook signature verification prevents fake events.
+
+Unique constraints in DB → avoid duplicate payment records.
+
+Webhooks control order completion (not checkout) → ensures only real Stripe payments trigger fulfillment.
+
+Raw payload stored for audit/debug.
+
+🔹 Summary
+
+This plugin:
+
+Adds a custom Stripe payment gateway to WooCommerce.
+
+Lets admins map products to Stripe subscription plans.
+
+Creates Stripe customers + subscriptions automatically at checkout.
+
+Relies entirely on invoice.payment_succeeded webhooks to mark orders as paid.
+
+Logs every successful payment in a custom SQL table for reporting and audits.
+
+Works without the official WooCommerce Subscriptions plugin.

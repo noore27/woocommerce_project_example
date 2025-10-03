@@ -1,0 +1,75 @@
+Payment Gateway (WooCommerce)
+
+Adds a custom PayPal subscription gateway (WC_Gateway_My_PayPal).
+
+On checkout, customers see a PayPal subscription button (credit card funding is disabled).
+
+The order is kept pending after approval — it’s not marked paid immediately.
+
+Only when PayPal sends a webhook confirming successful payment, the order is completed.
+
+2. Custom Database Table
+
+On plugin activation, creates wp_my_payments.
+
+Stores
+
+provider (paypalstripe),
+
+event id, subscription id, transaction id,
+
+customer details,
+
+amount, currency,
+
+raw event JSON.
+
+Indexed for quick lookups (by subscription, email+period, etc.).
+
+3. Product-Level PayPal Plan ID
+
+Each product can have a PayPal Plan ID (P-XXXX) set in admin.
+
+At checkout, this plan ID is passed to the PayPal JS SDK to create a subscription.
+
+4. Webhook Handling
+
+Registers wp-jsonmy-paypalv1webhook.
+
+Flow
+
+Get an access token from PayPal.
+
+Verify webhook signature with PayPal API.
+
+Extract subscription ID & transaction ID from event.
+
+Find the WooCommerce order linked to that subscription.
+
+If the event type indicates a successful payment (PAYMENT.SALE.COMPLETED, BILLING.SUBSCRIPTION.PAYMENT.SUCCEEDED, etc.)
+
+Mark the order as payment complete.
+
+Insert record into wp_my_payments.
+
+Add an order note.
+
+If WooCommerce Memberships is active → extend membership by +30 days.
+
+If the event is failedcancelledirrelevant
+
+Just add an order note (e.g. FAILED or CANCELLED).
+
+5. Fallback on Thank You Page
+
+If a paypal_sub_id is passed in the thank-you page URL and not yet saved, it writes it into the order meta.
+
+In short
+
+This plugin creates a secure PayPal subscription workflow for WooCommerce
+
+Orders only complete after a verified PayPal webhook confirms payment.
+
+Payments are logged in a custom table.
+
+Optionally, memberships are extended automatically on recurring payments.

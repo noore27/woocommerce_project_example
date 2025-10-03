@@ -1,0 +1,564 @@
+<?php
+/*
+Plugin Name: My Subscriptions Cancel (WP HTTP) + Memberships Sync
+Description: WooCommerce "My Account → View Order" page: instantly cancels Stripe/PayPal subscriptions and also cancels related WooCommerce Memberships. Auto-detects provider. Uses WordPress HTTP API only (no Stripe SDK / no cURL).
+Version: 1.4
+Author: You
+Text Domain: mysc
+*/
+
+if (!defined('ABSPATH')) exit;
+
+/* ===========================================================
+ * 0) Helpers (Stripe/PayPal keys, HTTP helpers)
+ * =========================================================== */
+
+// Stripe settings (reads existing "My Stripe Gateway" options)
+function mysc_get_stripe_keys() {
+    $s = get_option('woocommerce_my_stripe_settings', []);
+    return [
+        'pk'    => isset($s['publishable_key']) ? trim($s['publishable_key']) : '',
+        'sk'    => isset($s['secret_key']) ? trim($s['secret_key']) : '',
+        'whsec' => isset($s['webhook_secret']) ? trim($s['webhook_secret']) : '',
+    ];
+}
+
+// PayPal environment & credentials (reads from "My PayPal Gateway")
+function mysc_get_paypal_env_and_creds() {
+    if (!class_exists('WC_Payment_Gateway')) return [null,null,null,null];
+    $gws = WC()->payment_gateways ? WC()->payment_gateways->payment_gateways() : [];
+    $gw  = isset($gws['my_paypal']) ? $gws['my_paypal'] : null;
+    if (!$gw) return [null,null,null,null];
+
+    $base = ($gw->environment === 'live') ? 'https://api.paypal.com' : 'https://api.sandbox.paypal.com';
+    return [$base, $gw->client_id, $gw->secret, $gw->webhook_id];
+}
+
+/**
+ * Simple HTTP helper (tries to decode JSON)
+ *
+ * @param string $url
+ * @param array  $args  wp_remote_request arguments (headers/body included)
+ * @return array [code(int), body(string), json(mixed|null), response(array|WP_Error)]
+ */
+function mysc_http_request($url, $args = []) {
+    $default = [
+        'timeout' => 20,
+        'headers' => [],
+        'method'  => 'POST',
+    ];
+    $res = wp_remote_request($url, array_merge($default, $args));
+
+    if (is_wp_error($res)) {
+        return [0, '', null, $res];
+    }
+
+    $code = function_exists('wp_remote_retrieve_response_code')
+        ? wp_remote_retrieve_response_code($res)
+        : (int) wp_remote_retrieve_header($res, 'status');
+
+    $body = wp_remote_retrieve_body($res);
+    $json = null;
+    if (!is_wp_error($body) && is_string($body) && strlen($body)) {
+        $decoded = json_decode($body, true);
+        if (json_last_error() === JSON_ERROR_NONE) $json = $decoded;
+    }
+
+    return [$code, $body, $json, $res];
+}
+
+/**
+ * Get PayPal access token (OAuth2 Client Credentials)
+ */
+function mysc_paypal_get_access_token($base, $client_id, $secret) {
+    $url = rtrim($base, '/') . '/v1/oauth2/token';
+
+    $headers = [
+        'Accept'        => 'application/json',
+        'Authorization' => 'Basic ' . base64_encode($client_id . ':' . $secret),
+        'Content-Type'  => 'application/x-www-form-urlencoded',
+    ];
+
+    list($code, $body, $json) = mysc_http_request($url, [
+        'method' => 'POST',
+        'headers'=> $headers,
+        'body'   => 'grant_type=client_credentials',
+    ]);
+
+    if ($code >= 200 && $code < 300 && !empty($json['access_token'])) {
+        return $json['access_token'];
+    }
+    return null;
+}
+
+/* ===========================================================
+ * 1) Add "Cancel" button in View-Order page (auto-detect provider)
+ * =========================================================== */
+
+add_action('woocommerce_order_details_after_order_table', function($order) {
+    if (!$order instanceof WC_Order) return;
+
+    // Only owner can see
+    if ((int) get_current_user_id() !== (int) $order->get_user_id()) return;
+
+    $stripe_sub = $order->get_meta('stripe_subscription_id');
+    $paypal_sub = $order->get_meta('paypal_subscription_id');
+
+    // Detect provider: first meta, then payment method
+    $provider = null;
+    if ($stripe_sub) {
+        $provider = 'stripe';
+    } elseif ($paypal_sub) {
+        $provider = 'paypal';
+    } else {
+        $pm = $order->get_payment_method(); // 'my_stripe' | 'my_paypal'
+        if ($pm === 'my_stripe') $provider = 'stripe';
+        if ($pm === 'my_paypal') $provider = 'paypal';
+    }
+
+    if (!$provider) return; // no subscription found
+
+    ?>
+    <form method="post" style="margin:.5em 0;" onsubmit="return confirm('<?php echo esc_js(__('Are you sure you want to cancel this subscription immediately? This cannot be undone.', 'mysc')); ?>');">
+        <?php wp_nonce_field('mysc_cancel_sub_'.$order->get_id(), 'mysc_nonce'); ?>
+        <input type="hidden" name="mysc_action" value="cancel_subscription">
+        <input type="hidden" name="order_id" value="<?php echo esc_attr($order->get_id()); ?>">
+        <input type="hidden" name="provider" value="<?php echo esc_attr($provider); ?>">
+
+        <style>
+            .mysc-cancel-btn {
+                background: #dc2626 !important; /* red-600 */
+                color: #fff !important;
+                border-color: #b91c1c !important; /* red-700 */
+            }
+            .mysc-cancel-btn:hover,
+            .mysc-cancel-btn:focus {
+                background: #b91c1c !important;
+                color: #fff !important;
+                border-color: #991b1b !important;
+            }
+        </style>
+
+        <button class="button mysc-cancel-btn" type="submit">
+            <?php echo esc_html__('Cancel Subscription', 'mysc'); ?>
+        </button>
+    </form>
+    <?php
+});
+
+/* ===========================================================
+ * 2) Form handler: always cancel immediately
+ * =========================================================== */
+
+add_action('init', function() {
+    if (
+        'POST' === ($_SERVER['REQUEST_METHOD'] ?? '') &&
+        isset($_POST['mysc_action']) &&
+        $_POST['mysc_action'] === 'cancel_subscription'
+    ) {
+        $order_id = isset($_POST['order_id']) ? absint($_POST['order_id']) : 0;
+        $nonce    = $_POST['mysc_nonce'] ?? '';
+
+        if (!$order_id || !wp_verify_nonce($nonce, 'mysc_cancel_sub_'.$order_id)) {
+            wc_add_notice(__('Invalid request.', 'mysc'), 'error');
+            wp_safe_redirect(wc_get_page_permalink('myaccount'));
+            exit;
+        }
+
+        $order = wc_get_order($order_id);
+        if (!$order) {
+            wc_add_notice(__('Order not found.', 'mysc'), 'error');
+            wp_safe_redirect(wc_get_page_permalink('myaccount'));
+            exit;
+        }
+
+        // Security: only owner
+        if ((int) get_current_user_id() !== (int) $order->get_user_id()) {
+            wc_add_notice(__('This order does not belong to you.', 'mysc'), 'error');
+            wp_safe_redirect(wc_get_page_permalink('myaccount'));
+            exit;
+        }
+
+        // Detect provider again server-side (ignore client input)
+        $provider = null;
+        if ($order->get_meta('stripe_subscription_id')) $provider = 'stripe';
+        elseif ($order->get_meta('paypal_subscription_id')) $provider = 'paypal';
+        else {
+            $pm = $order->get_payment_method();
+            if ($pm === 'my_stripe') $provider = 'stripe';
+            if ($pm === 'my_paypal') $provider = 'paypal';
+        }
+
+        try {
+            if ($provider === 'stripe') {
+                mysc_cancel_stripe_immediate($order);
+            } elseif ($provider === 'paypal') {
+                mysc_cancel_paypal_immediate($order);
+            } else {
+                throw new Exception('Unable to detect subscription provider.');
+            }
+        } catch (Exception $e) {
+            wc_add_notice(__('Cancellation failed: ', 'mysc') . $e->getMessage(), 'error');
+        }
+
+        wp_safe_redirect($order->get_view_order_url());
+        exit;
+    }
+});
+
+/* ===========================================================
+ * 3) Stripe immediate cancellation (WP HTTP API, no SDK)
+ * =========================================================== */
+
+function mysc_cancel_stripe_immediate(WC_Order $order) {
+    $sub_id = $order->get_meta('stripe_subscription_id');
+    if (!$sub_id) throw new Exception('Stripe subscription ID not found.');
+
+    $keys = mysc_get_stripe_keys();
+    $sk   = $keys['sk'] ?: ($keys['secret_key'] ?? '');
+    if (!$sk) throw new Exception('Stripe Secret Key is not configured.');
+
+    // Stripe REST API: Cancel subscription immediately — DELETE /v1/subscriptions/{id}
+    // Auth: Basic (username=sk, password empty)
+    $url = 'https://api.stripe.com/v1/subscriptions/' . rawurlencode($sub_id);
+
+    $headers = [
+        'Authorization' => 'Basic ' . base64_encode($sk . ':'), // sk:
+        'Content-Type'  => 'application/x-www-form-urlencoded',
+    ];
+
+    list($code, $body, $json) = mysc_http_request($url, [
+        'method'  => 'DELETE',
+        'headers' => $headers,
+    ]);
+
+    if ($code >= 200 && $code < 300) {
+        $order->add_order_note('Stripe: Subscription cancelled immediately. ('.$sub_id.')');
+
+        // Cancel related memberships
+        mysc_cancel_memberships_for_order($order);
+        wc_add_notice(__('Subscription cancelled successfully.', 'mysc'), 'success');
+        return;
+    }
+
+    // Extract Stripe error message (if any)
+    $err_msg = '';
+    if (is_array($json) && isset($json['error']['message'])) {
+        $err_msg = (string) $json['error']['message'];
+    } elseif (is_string($body) && $body) {
+        $err_msg = $body;
+    }
+
+    $order->add_order_note('Stripe cancel failed ('.$code.'): '.$err_msg);
+    throw new Exception('Stripe cancellation failed. ' . $err_msg);
+}
+
+/* ===========================================================
+ * 4) PayPal immediate cancellation (WP HTTP API, no cURL)
+ * =========================================================== */
+
+function mysc_cancel_paypal_immediate(WC_Order $order) {
+    $sub_id = $order->get_meta('paypal_subscription_id');
+    if (!$sub_id) throw new Exception('PayPal subscription ID not found.');
+
+    list($base, $client_id, $secret) = mysc_get_paypal_env_and_creds();
+    if (!$base || !$client_id || !$secret) throw new Exception('PayPal credentials are missing.');
+
+    $token = mysc_paypal_get_access_token($base, $client_id, $secret);
+    if (!$token) throw new Exception('Unable to obtain PayPal access token.');
+
+    // PayPal API: Cancel subscription immediately
+    // POST /v1/billing/subscriptions/{id}/cancel  → returns 204
+    $url = rtrim($base, '/') . '/v1/billing/subscriptions/' . rawurlencode($sub_id) . '/cancel';
+
+    $headers = [
+        'Authorization' => 'Bearer ' . $token,
+        'Content-Type'  => 'application/json',
+    ];
+
+    $payload = json_encode([
+        'reason' => 'Immediate cancel requested by customer',
+    ]);
+
+    list($code, $body, $json) = mysc_http_request($url, [
+        'method'  => 'POST',
+        'headers' => $headers,
+        'body'    => $payload,
+    ]);
+
+    if ((int) $code === 204) {
+        $order->add_order_note('PayPal: Subscription cancelled immediately. ('.$sub_id.')');
+
+        // Cancel related memberships
+        mysc_cancel_memberships_for_order($order);
+        wc_add_notice(__('Subscription cancelled successfully.', 'mysc'), 'success');
+        return;
+    }
+
+    $err_msg = is_string($body) ? $body : '';
+    if (is_array($json) && isset($json['message'])) {
+        $err_msg = (string) $json['message'];
+    }
+    $order->add_order_note('PayPal cancel failed ('.$code.'): '.$err_msg);
+    throw new Exception('PayPal cancellation failed.');
+}
+
+/* ===========================================================
+ * 5) WooCommerce Memberships: Cancel memberships related to order
+ * =========================================================== */
+
+/**
+ * Does the order contain a product that grants this membership plan?
+ */
+function mysc_order_contains_plan($order, $plan_id) {
+    if (!function_exists('wc_memberships_get_membership_plan')) return false;
+
+    $plan = wc_memberships_get_membership_plan($plan_id);
+    if (!$plan) return false;
+
+    // Product IDs that grant this plan
+    $plan_product_ids = is_callable([$plan, 'get_product_ids']) ? (array) $plan->get_product_ids() : [];
+
+    if (empty($plan_product_ids)) return false;
+
+    foreach ($order->get_items('line_item') as $item) {
+        $pid = (int) $item->get_product_id();
+        $vid = (int) $item->get_variation_id();
+        if (in_array($pid, $plan_product_ids, true) || ($vid && in_array($vid, $plan_product_ids, true))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Cancel active user memberships associated with this order.
+ * Matching rules:
+ *   (a) user_membership._order_id == order_id
+ *   OR
+ *   (b) order contains a product that grants the membership plan
+ */
+function mysc_cancel_memberships_for_order(WC_Order $order) {
+    if (!function_exists('wc_memberships_get_user_memberships')) {
+        return;
+    }
+
+    $user_id = (int) $order->get_user_id();
+    if (!$user_id) return;
+
+    $candidate_statuses = ['active', 'pending', 'complimentary', 'delayed', 'paused'];
+
+    $user_memberships = wc_memberships_get_user_memberships($user_id, [
+        'status' => $candidate_statuses,
+    ]);
+
+    if (empty($user_memberships)) return;
+
+    $cancelled_any = false;
+
+    foreach ($user_memberships as $um) {
+        if (!is_object($um)) continue;
+
+        // 1) Opened by this order?
+        $um_order_id = 0;
+        if (method_exists($um, 'get_order_id')) {
+            $um_order_id = (int) $um->get_order_id();
+        } else {
+            $um_order_id = (int) get_post_meta($um->get_id(), '_order_id', true);
+        }
+        $matches_order = ($um_order_id === (int) $order->get_id());
+
+        // 2) Does this plan come from one of the products in order?
+        $plan_id = method_exists($um, 'get_plan_id') ? (int) $um->get_plan_id() : (int) get_post_meta($um->get_id(), '_membership_plan_id', true);
+        $matches_products = $plan_id ? mysc_order_contains_plan($order, $plan_id) : false;
+
+        if ($matches_order || $matches_products) {
+            if (method_exists($um, 'cancel_membership')) {
+                $um->cancel_membership([
+                    'move_end_date_to' => current_time('mysql', true),
+                ]);
+            } elseif (method_exists($um, 'update_status')) {
+                $um->update_status('cancelled');
+            } elseif (method_exists($um, 'set_status')) {
+                $um->set_status('cancelled');
+            } else {
+                wp_update_post([
+                    'ID'          => $um->get_id(),
+                    'post_status' => 'wcm-cancelled',
+                ]);
+            }
+
+            $cancelled_any = true;
+
+            $order->add_order_note(sprintf(
+                'Membership cancelled (User Membership #%d, Plan #%d).',
+                (int) $um->get_id(),
+                (int) $plan_id
+            ));
+        }
+    }
+
+    if ($cancelled_any) {
+        wc_add_notice(__('Your site membership was cancelled.', 'mysc'), 'success');
+    }
+}
+
+/* ===========================================================
+ * Replace order title with product name
+ * =========================================================== */
+add_filter( 'woocommerce_endpoint_view-order_title', function( $title, $endpoint, $order ) {
+    if ( $order instanceof WC_Order ) {
+        $items = $order->get_items();
+        $first_item = reset( $items );
+        if ( $first_item ) {
+            return $first_item->get_name();
+        }
+    }
+    return $title;
+}, 10, 3 );
+
+/* ===========================================================
+ * View Order page design adjustments
+ * =========================================================== */
+add_action('wp_footer', function () {
+    if ( is_account_page() && is_wc_endpoint_url('view-order') ) {
+        global $wp;
+        $order_id = absint($wp->query_vars['view-order'] ?? 0);
+        if ( $order_id ) {
+            $order = wc_get_order($order_id);
+            if ( $order ) {
+                $items = $order->get_items();
+                $first_item = reset($items);
+                $product_name = $first_item ? $first_item->get_name() : '';
+                ?>
+                <script>
+                document.addEventListener('DOMContentLoaded', function(){
+                    const h1 = document.querySelector('h1.wp-block-post-title');
+                    if(h1 && <?php echo json_encode($product_name); ?>){
+                        h1.textContent = <?php echo json_encode($product_name); ?>;
+                    }
+                });
+                </script>
+                <?php
+            }
+        }
+    }
+});
+
+add_action('wp_footer', function () {
+    if ( is_account_page() && is_wc_endpoint_url('view-order') ) {
+        ?>
+        <style>
+        .woocommerce-MyAccount-content > p:first-of-type {
+            display: none !important;
+        }
+        </style>
+        <?php
+    }
+});
+add_action('wp_footer', function () {
+    if ( is_account_page() && is_wc_endpoint_url('view-order') ) {
+        ?>
+        <style>
+        .woocommerce-order-details .product-quantity {
+            display: none !important;
+        }
+        </style>
+        <?php
+    }
+});
+
+/* ===========================================================
+ * Remove product links in order details and account pages
+ * =========================================================== */
+add_filter( 'woocommerce_order_item_name', function( $item_name, $item, $is_visible ) {
+    if ( is_account_page() && is_wc_endpoint_url('view-order') ) {
+        $product = $item->get_product();
+        if ( $product ) {
+            return esc_html( $product->get_name() );
+        }
+    }
+    return $item_name;
+}, 10, 3 );
+
+add_action('wp_footer', function () {
+    if (
+        function_exists('is_account_page') && is_account_page() &&
+        function_exists('is_wc_endpoint_url') && is_wc_endpoint_url('view-order')
+    ) {
+        ?>
+        <style>
+        .woocommerce-order-details .woocommerce-table__product-name a {
+            pointer-events: none !important;
+            cursor: default !important;
+            text-decoration: none !important;
+            color: inherit !important;
+        }
+        .woocommerce-order-downloads td.download-product a {
+            pointer-events: none !important;
+            cursor: default !important;
+            text-decoration: none !important;
+            color: inherit !important;
+        }
+        </style>
+
+        <script>
+        document.addEventListener('DOMContentLoaded', function(){
+            var sel = '.woocommerce-order-details .woocommerce-table__product-name a, ' +
+                      '.woocommerce-order-downloads td.download-product a';
+            document.querySelectorAll(sel).forEach(function(a){
+                var span = document.createElement('span');
+                span.textContent = a.textContent.trim();
+                a.replaceWith(span);
+            });
+        });
+        </script>
+        <?php
+    }
+});
+
+add_action('wp_footer', function () {
+    if ( is_account_page() && is_wc_endpoint_url('view-order') ) {
+        ?>
+        <style>
+        .woocommerce-order-details .order-again {
+            display: none !important;
+        }
+        </style>
+        <?php
+    }
+});
+
+// Replace "Order" column with product name in Orders table
+add_filter( 'woocommerce_my_account_my_orders_columns', function( $columns ) {
+    if ( isset( $columns['order-number'] ) ) {
+        $columns['order-number'] = __( 'Product', 'predicttrader' );
+    }
+    return $columns;
+}, 20 );
+
+add_action( 'woocommerce_my_account_my_orders_column_order-number', function( $order ) {
+    if ( ! $order instanceof WC_Order ) {
+        return;
+    }
+    $items = $order->get_items();
+    $first_item = reset( $items );
+    if ( $first_item ) {
+        echo esc_html( $first_item->get_name() );
+    }
+});
+
+add_action('wp_footer', function () {
+    if ( is_account_page() && is_wc_endpoint_url('downloads') ) {
+        ?>
+        <style>
+        .woocommerce-order-downloads td.download-product a {
+            pointer-events: none !important;
+            cursor: default !important;
+            text-decoration: none !important;
+            color: inherit !important;
+        }
+        </style>
+        <?php
+    }
+});

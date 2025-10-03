@@ -1,0 +1,504 @@
+<?php
+/*
+Plugin Name: My PayPal Gateway
+Description: Custom WooCommerce PayPal Subscription integration (no redirect). Completes order only on successful webhook.
+Version: 1.4
+Author: You
+*/
+
+if (!defined('ABSPATH')) exit;
+
+/**
+ * ==========================================================
+ * 0) Create payments table
+ * ==========================================================
+ */
+register_activation_hook(__FILE__, function () {
+    global $wpdb;
+    $table   = $wpdb->prefix . 'my_payments';
+    $charset = $wpdb->get_charset_collate();
+
+    $sql = "CREATE TABLE IF NOT EXISTS $table (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        provider ENUM('stripe','paypal') NOT NULL,
+        provider_event_id VARCHAR(128) NOT NULL,
+        event_time DATETIME NOT NULL,
+        period CHAR(7) NOT NULL,
+        order_id BIGINT UNSIGNED NULL,
+        customer_email VARCHAR(191) NULL,
+        customer_id VARCHAR(128) NULL,
+        subscription_id VARCHAR(128) NULL,
+        transaction_id VARCHAR(128) NULL,
+        amount_cents BIGINT NULL,
+        currency CHAR(3) NULL,
+        raw LONGTEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uniq_provider_event (provider, provider_event_id),
+        UNIQUE KEY uniq_provider_txn (provider, transaction_id),
+        KEY idx_period (period),
+        KEY idx_email_period (customer_email, period),
+        KEY idx_subscription (subscription_id)
+    ) $charset;";
+
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    dbDelta($sql);
+});
+
+/**
+ * ==========================================================
+ * 1) Register gateway
+ * ==========================================================
+ */
+add_filter('woocommerce_payment_gateways', function($methods) {
+    $methods[] = 'WC_Gateway_My_PayPal';
+    return $methods;
+});
+
+/**
+ * ==========================================================
+ * 2) Gateway class
+ * ==========================================================
+ */
+add_action('plugins_loaded', function() {
+    if (!class_exists('WC_Payment_Gateway')) return;
+
+    class WC_Gateway_My_PayPal extends WC_Payment_Gateway {
+        public function __construct() {
+            $this->id                 = 'my_paypal';
+            $this->method_title       = 'My PayPal Gateway';
+            $this->method_description = 'Custom PayPal subscription payments (vault + webhook, no redirect).';
+            $this->has_fields         = true;
+
+            $this->init_form_fields();
+            $this->init_settings();
+
+            $this->title       = $this->get_option('title');
+            $this->client_id   = $this->get_option('client_id');
+            $this->secret      = $this->get_option('secret');
+            $this->environment = $this->get_option('environment', 'sandbox');
+            $this->webhook_id  = $this->get_option('webhook_id');
+
+            add_action(
+                'woocommerce_update_options_payment_gateways_' . $this->id,
+                [$this, 'process_admin_options']
+            );
+
+            add_action('wp_enqueue_scripts', [$this, 'enqueue_js']);
+        }
+
+        public function init_form_fields() {
+            $this->form_fields = [
+                'enabled' => [
+                    'title'   => 'Enable/Disable',
+                    'type'    => 'checkbox',
+                    'label'   => 'Enable My PayPal Gateway',
+                    'default' => 'yes'
+                ],
+                'title' => [
+                    'title'   => 'Title',
+                    'type'    => 'text',
+                    'default' => 'PayPal (Subscription)',
+                ],
+                'environment' => [
+                    'title'   => 'Environment',
+                    'type'    => 'select',
+                    'options' => ['sandbox' => 'Sandbox', 'live' => 'Live'],
+                    'default' => 'sandbox',
+                ],
+                'client_id' => [
+                    'title' => 'PayPal Client ID',
+                    'type'  => 'text',
+                ],
+                'secret' => [
+                    'title' => 'PayPal Secret',
+                    'type'  => 'password',
+                ],
+                'webhook_id' => [
+                    'title'       => 'PayPal Webhook ID',
+                    'type'        => 'text',
+                    'description' => 'From PayPal Dashboard → Webhooks',
+                ],
+            ];
+        }
+
+        public function is_available() {
+            return 'yes' === $this->get_option('enabled') && !empty($this->client_id);
+        }
+
+        public function payment_fields() {
+            echo '<p>Click the PayPal button below to start your subscription.</p>';
+            echo '<input type="hidden" name="paypal_subscription_id" id="paypal_subscription_id" value="">';
+            echo '<div id="paypal-button-container"></div>';
+        }
+
+        public function enqueue_js() {
+            if (!(function_exists('is_checkout') && is_checkout())) return;
+
+            $client_id = $this->client_id;
+
+            wp_enqueue_script(
+                'paypal-sdk',
+                'https://www.paypal.com/sdk/js?client-id=' . rawurlencode($client_id) . '&vault=true&intent=subscription&components=buttons&disable-funding=card,credit',
+                [],
+                null,
+                true
+            );
+
+            wp_add_inline_script('paypal-sdk', $this->inline_js(), 'after');
+        }
+
+        private function inline_js() {
+            $plan_id = '';
+            if (WC()->cart) {
+                foreach (WC()->cart->get_cart() as $cart_item) {
+                    $pid = $cart_item['product_id'];
+                    $p   = get_post_meta($pid, '_paypal_plan_id', true);
+                    if (!empty($p)) { $plan_id = $p; break; }
+                }
+            }
+
+            return "
+            (function($){
+                function toggleButtons() {
+                    var method = $('input[name=\"payment_method\"]:checked').val();
+                    if (method === 'my_paypal') {
+                        $('.form-row.place-order').hide();
+                        $('#paypal-button-container').show();
+                    } else {
+                        $('.form-row.place-order').show();
+                        $('#paypal-button-container').hide();
+                    }
+                }
+
+                function renderBtn(){
+                    if (!window.paypal) return;
+                    var container = document.getElementById('paypal-button-container');
+                    if (!container) return;
+
+                    toggleButtons();
+                    var chosen = $('input[name=\"payment_method\"]:checked').val();
+                    if (chosen !== 'my_paypal') {
+                        container.innerHTML = '';
+                        return;
+                    }
+                    if (container.innerHTML.trim() !== '') return;
+
+                    paypal.Buttons({
+                      funding: { disallowed: [paypal.FUNDING.CARD] },
+                      createSubscription: function(data, actions) {
+                        return actions.subscription.create({ plan_id: '" . esc_js($plan_id) . "' });
+                      },
+                      onApprove: function(data, actions) {
+                        document.getElementById('paypal_subscription_id').value = data.subscriptionID;
+                        document.querySelector('#place_order').click();
+                      },
+                      onError: function(err) {
+                        alert('PayPal error: ' + err);
+                      }
+                    }).render('#paypal-button-container');
+                }
+
+                $(document).ready(renderBtn);
+                $(document.body).on('updated_checkout', renderBtn);
+                $(document).on('change', 'input[name=\"payment_method\"]', renderBtn);
+            })(jQuery);
+            ";
+        }
+
+        public function process_payment($order_id) {
+            $order  = wc_get_order($order_id);
+            $sub_id = isset($_POST['paypal_subscription_id']) ? sanitize_text_field($_POST['paypal_subscription_id']) : '';
+
+            if (empty($sub_id)) {
+                wc_add_notice('PayPal subscription approval not received.', 'error');
+                return ['result' => 'fail'];
+            }
+
+            $order->update_meta_data('paypal_subscription_id', $sub_id);
+            $order->add_order_note('PayPal: Customer approved subscription. Awaiting webhook confirmation.');
+            $order->save();
+
+            return [
+                'result'   => 'success',
+                'redirect' => add_query_arg(
+                    'paypal_sub_id',
+                    rawurlencode($sub_id),
+                    $this->get_return_url($order)
+                ),
+            ];
+        }
+    }
+});
+
+/**
+ * ==========================================================
+ * 3) Add product-level PayPal Plan ID
+ * ==========================================================
+ */
+add_action('woocommerce_product_options_general_product_data', function() {
+    woocommerce_wp_text_input([
+        'id'          => '_paypal_plan_id',
+        'label'       => 'PayPal Plan ID (P-XXXX)',
+        'desc_tip'    => true,
+        'description' => 'Enter the PayPal Plan ID linked to this product.',
+    ]);
+});
+add_action('woocommerce_process_product_meta', function($post_id) {
+    if (isset($_POST['_paypal_plan_id'])) {
+        update_post_meta($post_id, '_paypal_plan_id', sanitize_text_field($_POST['_paypal_plan_id']));
+    }
+});
+
+/**
+ * ==========================================================
+ * 4) Auto-select if only one gateway
+ * ==========================================================
+ */
+add_filter('woocommerce_available_payment_gateways', function($gateways) {
+    if (count($gateways) === 1) {
+        $gateway = current($gateways);
+        $gateway->chosen = true;
+    }
+    return $gateways;
+});
+
+/**
+ * ==========================================================
+ * 5) Webhook handler
+ * ==========================================================
+ */
+add_action('rest_api_init', function () {
+    register_rest_route('my-paypal/v1', '/webhook', [
+        'methods'  => 'POST',
+        'callback' => 'my_paypal_handle_webhook',
+        'permission_callback' => '__return_true',
+    ]);
+});
+
+// Get credentials
+function my_paypal_get_env_and_creds() {
+    if (!class_exists('WC_Payment_Gateway')) return [null, null, null, null];
+    $gateways = WC()->payment_gateways ? WC()->payment_gateways->payment_gateways() : [];
+    $gw = isset($gateways['my_paypal']) ? $gateways['my_paypal'] : null;
+    if (!$gw) return [null, null, null, null];
+
+    $base = ($gw->environment === 'live')
+        ? 'https://api.paypal.com'
+        : 'https://api.sandbox.paypal.com';
+
+    return [$base, $gw->client_id, $gw->secret, $gw->webhook_id];
+}
+
+// Access token
+function my_paypal_get_access_token($base, $client_id, $secret) {
+    $ch = curl_init("$base/v1/oauth2/token");
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => 'grant_type=client_credentials',
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_USERPWD => $client_id . ':' . $secret,
+        CURLOPT_HTTPHEADER => ['Accept: application/json'],
+        CURLOPT_TIMEOUT => 20,
+    ]);
+    $res = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($code >= 200 && $code < 300) {
+        $json = json_decode($res, true);
+        return $json['access_token'] ?? null;
+    }
+    return null;
+}
+
+// Verify webhook signature
+function my_paypal_verify_signature($base, $access_token, $webhook_id, $headers, $raw_body) {
+    $flat = [];
+    foreach ($headers as $k => $v) {
+        $key = is_string($k) ? strtoupper($k) : $k;
+        $flat[$key] = is_array($v) ? reset($v) : $v;
+    }
+    $tid  = $flat['PAYPAL-TRANSMISSION-ID']   ?? ($_SERVER['HTTP_PAYPAL_TRANSMISSION_ID'] ?? '');
+    $time = $flat['PAYPAL-TRANSMISSION-TIME'] ?? ($_SERVER['HTTP_PAYPAL_TRANSMISSION_TIME'] ?? '');
+    $cert = $flat['PAYPAL-CERT-URL']          ?? ($_SERVER['HTTP_PAYPAL_CERT_URL'] ?? '');
+    $algo = $flat['PAYPAL-AUTH-ALGO']         ?? ($_SERVER['HTTP_PAYPAL_AUTH_ALGO'] ?? '');
+    $tsig = $flat['PAYPAL-TRANSMISSION-SIG']  ?? ($_SERVER['HTTP_PAYPAL_TRANSMISSION_SIG'] ?? '');
+
+    if (!$tid || !$time || !$cert || !$algo || !$tsig || !$webhook_id) return false;
+
+    $payload = json_encode([
+        'auth_algo'         => $algo,
+        'cert_url'          => $cert,
+        'transmission_id'   => $tid,
+        'transmission_sig'  => $tsig,
+        'transmission_time' => $time,
+        'webhook_id'        => $webhook_id,
+        'webhook_event'     => json_decode($raw_body, true),
+    ]);
+
+    $ch = curl_init("$base/v1/notifications/verify-webhook-signature");
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => $payload,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $access_token,
+        ],
+        CURLOPT_TIMEOUT => 20,
+    ]);
+    $res  = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($code >= 200 && $code < 300) {
+        $json = json_decode($res, true);
+        return isset($json['verification_status']) && $json['verification_status'] === 'SUCCESS';
+    }
+    return false;
+}
+
+// Extract subscription id
+function my_paypal_extract_subscription_id_from_event($event) {
+    $res = $event['resource'] ?? [];
+    if (!empty($res['id']) && str_starts_with($res['id'], 'I-')) return $res['id'];
+    if (!empty($res['billing_agreement_id'])) return $res['billing_agreement_id'];
+    if (!empty($res['supplementary_data']['related_ids']['subscription_id']))
+        return $res['supplementary_data']['related_ids']['subscription_id'];
+    if (!empty($res['supplementary_data']['related_ids']['billing_agreement_id']))
+        return $res['supplementary_data']['related_ids']['billing_agreement_id'];
+    return '';
+}
+
+// Find order by subscription
+function my_paypal_find_order_by_subscription_id($sub_id) {
+    if (!$sub_id) return false;
+    $orders = wc_get_orders([
+        'limit'      => 1,
+        'type'       => 'shop_order',
+        'status'     => array_keys(wc_get_order_statuses()),
+        'meta_key'   => 'paypal_subscription_id',
+        'meta_value' => $sub_id,
+        'return'     => 'objects',
+    ]);
+    return !empty($orders) ? (is_array($orders) ? $orders[0] : $orders) : false;
+}
+
+// Main webhook
+function my_paypal_handle_webhook(WP_REST_Request $request) {
+    list($base, $client_id, $secret, $webhook_id) = my_paypal_get_env_and_creds();
+    if (!$base || !$client_id || !$secret || !$webhook_id) {
+        return new WP_REST_Response(['ok' => false, 'reason' => 'Missing PayPal creds/webhook_id'], 400);
+    }
+
+    $raw     = $request->get_body();
+    $headers = $request->get_headers();
+
+    $token = my_paypal_get_access_token($base, $client_id, $secret);
+    if (!$token) return new WP_REST_Response(['ok' => false, 'reason' => 'Token error'], 400);
+    if (!my_paypal_verify_signature($base, $token, $webhook_id, $headers, $raw))
+        return new WP_REST_Response(['ok' => false, 'reason' => 'Verification failed'], 400);
+
+    $event = json_decode($raw, true);
+    $type  = $event['event_type'] ?? '';
+    $res   = $event['resource'] ?? [];
+
+    $subscription_id = my_paypal_extract_subscription_id_from_event($event);
+    $order = $subscription_id ? my_paypal_find_order_by_subscription_id($subscription_id) : false;
+
+    $success_events = [
+        'BILLING.SUBSCRIPTION.PAYMENT.SUCCEEDED',
+        'PAYMENT.CAPTURE.COMPLETED',
+        'PAYMENT.SALE.COMPLETED',
+    ];
+
+    $txn_id   = $res['id'] ?? ($res['capture_id'] ?? '');
+    $amount   = $res['amount']['value'] ?? ($res['amount']['total'] ?? '');
+    $currency = $res['amount']['currency_code'] ?? ($res['amount']['currency'] ?? '');
+
+    if ($order && in_array($type, $success_events, true)) {
+        // Complete order
+        $order->payment_complete($txn_id ?: '');
+        if ($txn_id) $order->update_meta_data('_paypal_last_success_txn', $txn_id);
+        $order->add_order_note('PayPal: Successful payment (webhook).');
+        $order->save();
+
+        // Optional: Extend membership if WooCommerce Memberships installed
+        $user_id = $order->get_user_id();
+        if ($user_id && function_exists('wc_memberships_get_user_memberships')) {
+            foreach ($order->get_items() as $item) {
+                $product_id = $item->get_product_id();
+                $plans = wc_memberships_get_membership_plans();
+                foreach ($plans as $plan) {
+                    if ($plan->has_product($product_id)) {
+                        $user_memberships = wc_memberships_get_user_memberships($user_id, $plan->get_id());
+                        foreach ($user_memberships as $membership) {
+                            $end_date = $membership->get_end_date('timestamp');
+                            $base_time = $end_date && $end_date > time() ? $end_date : time();
+                            $new_date  = date('Y-m-d H:i:s', strtotime('+30 days', $base_time));
+                            $membership->set_end_date($new_date);
+                            $membership->save();
+                            $order->add_order_note('Membership plan #' . $plan->get_id() . ' extended 30 days.');
+                        }
+                    }
+                }
+            }
+        }
+
+        // Insert into my_payments
+        global $wpdb;
+        $table = $wpdb->prefix . 'my_payments';
+        $period    = gmdate('Y-m');
+        $amount_ct = ($amount !== '' ? intval(round(floatval($amount) * 100)) : null);
+
+        $wpdb->insert($table, [
+            'provider'          => 'paypal',
+            'provider_event_id' => $event['id'] ?? '',
+            'event_time'        => gmdate('Y-m-d H:i:s', strtotime($event['create_time'] ?? 'now')),
+            'period'            => $period,
+            'order_id'          => $order->get_id(),
+            'customer_email'    => $order->get_billing_email(),
+            'customer_id'       => $res['payer']['payer_id'] ?? ($res['subscriber']['payer_id'] ?? null),
+            'subscription_id'   => $subscription_id ?: null,
+            'transaction_id'    => $txn_id ?: null,
+            'amount_cents'      => $amount_ct,
+            'currency'          => $currency ?: null,
+            'raw'               => $raw,
+        ]);
+
+        return new WP_REST_Response(['ok' => true], 200);
+    }
+
+    // Failed / ignored
+    if ($order) {
+        if ($type === 'BILLING.SUBSCRIPTION.PAYMENT.FAILED') {
+            $order->add_order_note('PayPal: Payment FAILED (webhook).');
+        } elseif ($type === 'BILLING.SUBSCRIPTION.CANCELLED') {
+            $order->add_order_note('PayPal: Subscription CANCELLED (webhook).');
+        }
+        $order->save();
+    }
+
+    return new WP_REST_Response(['ok' => true, 'ignored' => $type], 200);
+}
+
+/**
+ * ==========================================================
+ * 6) Thankyou hook fallback
+ * ==========================================================
+ */
+add_action('woocommerce_thankyou_my_paypal', function ($order_id) {
+    if (!$order_id) return;
+
+    $sub_id = isset($_GET['paypal_sub_id']) ? sanitize_text_field(wp_unslash($_GET['paypal_sub_id'])) : '';
+    if (!$sub_id) return;
+
+    $order = wc_get_order($order_id);
+    if (!$order) return;
+
+    if (!$order->get_meta('paypal_subscription_id')) {
+        $order->update_meta_data('paypal_subscription_id', $sub_id);
+        $order->add_order_note('PayPal: Subscription ID saved via thankyou fallback.');
+        $order->save();
+    }
+});
